@@ -5,6 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const dir = mkdtempSync(join(tmpdir(), "pd-mcp-"));
@@ -295,6 +296,27 @@ ok("set_project_mode switches to free and advancing skips missing items");
 
 // Update project and search
 const up = JSON.parse(await call("create_project", { name: "Old name", problem: "old problem", users: "u", goal: "g" }));
+
+// Verify the complete MCP error result when persistence fails after the edit.
+const smokePath = join(dir, "yeti.sqlite");
+const fault = new DatabaseSync(smokePath);
+try {
+  fault.exec(`
+    CREATE TRIGGER abort_save BEFORE INSERT ON projects BEGIN
+      SELECT RAISE(ABORT, 'synthetic save failure');
+    END;
+  `);
+  const prior = persisted(smokePath);
+  const result = await client.callTool({ name: "update_project", arguments: { projectId: up.id, name: "Unsaved" } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /synthetic save failure/);
+  assert.deepEqual(persisted(smokePath), prior);
+} finally {
+  fault.exec("DROP TRIGGER IF EXISTS abort_save");
+  fault.close();
+}
+ok("a failed save rolls back and returns an MCP error");
+
 const renamed = JSON.parse(await call("update_project", { projectId: up.id, name: "New name" }));
 assert.equal(renamed.name, "New name");
 assert.equal(renamed.problem, "old problem", "untouched fields stay");
@@ -579,4 +601,123 @@ assert.deepEqual(bound.tracker, { kind: "github", target: "owner/repo" });
 ok("a project is bound to one tracker, and invalid targets are refused");
 
 await client.close();
+
+// Distinct ESM instances have independent cached SQLite connections to one file.
+let storeId = 0;
+async function openStore(path) {
+  const saved = process.env.PRODUCT_DESIGN_DB;
+  process.env.PRODUCT_DESIGN_DB = path;
+  try {
+    return await import(`../dist/store.js?connection=${++storeId}`);
+  } finally {
+    if (saved === undefined) delete process.env.PRODUCT_DESIGN_DB;
+    else process.env.PRODUCT_DESIGN_DB = saved;
+  }
+}
+
+const project = (id, name) => ({
+  id, name, problem: "p", users: "u", goal: "g", phase: 0, closed: false, rice: [], flows: [], createdAt: "x",
+});
+
+function persisted(path) {
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try {
+    const projects = reader.prepare("SELECT data FROM projects ORDER BY id").all().map((r) => JSON.parse(r.data));
+    const meta = Object.fromEntries(reader.prepare("SELECT key, value FROM meta").all().map((r) => [r.key, r.value]));
+    return { projects, meta };
+  } finally {
+    reader.close();
+  }
+}
+
+for (const [target, label] of [[0, "same project"], [1, "different projects"]]) {
+  // Pre-version SQLite, with an unrelated key and a conflicting leftover db.json.
+  const folder = mkdtempSync(join(tmpdir(), "pd-store-"));
+  const path = join(folder, "yeti.sqlite");
+  const expected = [project(1, "One"), project(2, "Two")];
+  const old = new DatabaseSync(path);
+  try {
+    old.exec(`
+      CREATE TABLE projects (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE requirements (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE stories (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE decisions (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+      INSERT INTO requirements VALUES (3, '{"id":3,"projectId":2,"title":"Keep"}');
+      INSERT INTO stories VALUES (4, '{"id":4,"projectId":2,"goal":"Keep"}');
+      INSERT INTO decisions VALUES (5, '{"id":5,"projectId":2,"title":"Keep"}');
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('nextId', '9'), ('extra', 'keep');
+    `);
+    const insert = old.prepare("INSERT INTO projects VALUES (?, ?)");
+    for (const p of expected) insert.run(p.id, JSON.stringify(p));
+  } finally {
+    old.close();
+  }
+  writeFileSync(join(folder, "db.json"), JSON.stringify({ projects: [project(1, "Ignored")], nextId: 2 }));
+
+  const writerA = await openStore(path);
+  const writerB = await openStore(path);
+  const a = await writerA.loadDb();
+  const b = await writerB.loadDb();
+  assert.deepEqual(a.projects, expected);
+  assert.deepEqual(b.projects, expected);
+  assert.deepEqual(persisted(path).meta, { nextId: "9", extra: "keep" });
+  a.projects[0].name = "A saved";
+  b.projects[target].goal = "B intended";
+  await writerA.saveDb(a);
+  await assert.rejects(writerB.saveDb(b), /Write conflict: .*Reload/);
+  assert.equal(a.version, 1);
+  assert.equal(b.version, 0);
+  expected[0].name = "A saved";
+  assert.deepEqual(persisted(path), { projects: expected, meta: { nextId: "9", version: "1", extra: "keep" } });
+
+  const fresh = await writerB.loadDb();
+  assert.deepEqual(fresh.requirements, [{ id: 3, projectId: 2, title: "Keep" }]);
+  assert.deepEqual(fresh.stories, [{ id: 4, projectId: 2, goal: "Keep" }]);
+  assert.deepEqual(fresh.decisions, [{ id: 5, projectId: 2, title: "Keep" }]);
+  fresh.projects[target].goal = b.projects[target].goal;
+  await writerB.saveDb(fresh);
+  expected[target].goal = "B intended";
+  assert.deepEqual(persisted(path), { projects: expected, meta: { nextId: "9", version: "2", extra: "keep" } });
+  ok(`old SQLite upgrade and stale write refusal (${label}), then reapply after reload`);
+}
+
+const importDir = mkdtempSync(join(tmpdir(), "pd-import-"));
+const importPath = join(importDir, "yeti.sqlite");
+const jsonPath = join(importDir, "db.json");
+const importerA = await openStore(importPath);
+const importerB = await openStore(importPath);
+writeFileSync(jsonPath, "{");
+await assert.rejects(importerA.loadDb(), SyntaxError);
+assert.deepEqual(persisted(importPath).meta, {});
+writeFileSync(jsonPath, JSON.stringify({ projects: [project(1, "Dup"), project(1, "Dup")] }));
+await assert.rejects(importerA.loadDb(), /UNIQUE constraint failed/);
+assert.deepEqual(persisted(importPath), { projects: [], meta: {} });
+const legacy = JSON.stringify({ projects: [project(1, "First")], nextId: 6 });
+writeFileSync(jsonPath, legacy);
+const audit = new DatabaseSync(importPath);
+try {
+  audit.exec(`
+    CREATE TABLE imports (id INTEGER);
+    CREATE TRIGGER record_import AFTER INSERT ON projects BEGIN
+      INSERT INTO imports VALUES (new.id);
+    END;
+  `);
+  // Both calls reach the async file read before either import can commit.
+  const [a, b] = await Promise.all([importerA.loadDb(), importerB.loadDb()]);
+  assert.deepEqual(a, b);
+  assert.equal(a.version, 1);
+  assert.equal(a.nextId, 6);
+  assert.equal(a.projects[0].name, "First");
+  assert.equal(audit.prepare("SELECT count(*) AS n FROM imports").get().n, 1);
+  assert.equal(readFileSync(jsonPath, "utf8"), legacy);
+  writeFileSync(jsonPath, JSON.stringify({ projects: [project(1, "Changed")], nextId: 2 }));
+  const reopened = await openStore(importPath);
+  assert.deepEqual(await reopened.loadDb(), a);
+  assert.deepEqual(persisted(importPath), { projects: [project(1, "First")], meta: { nextId: "6", version: "1" } });
+} finally {
+  audit.close();
+}
+ok("failed JSON import remains retryable and two first readers import exactly once");
+
 console.log(`\n${passed} checks passed`);

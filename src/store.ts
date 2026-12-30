@@ -76,6 +76,7 @@ export type DB = {
   stories: Story[];
   decisions: Decision[];
   nextId: number;
+  version: number;
 };
 
 let connection: DatabaseSync | undefined;
@@ -87,6 +88,7 @@ function openDb(): DatabaseSync {
   mkdirSync(dirname(DB_PATH), { recursive: true });
   const c = new DatabaseSync(DB_PATH);
   c.exec(`
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS requirements (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS stories (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
@@ -97,44 +99,107 @@ function openDb(): DatabaseSync {
   return c;
 }
 
-export async function loadDb(): Promise<DB> {
-  const c = openDb();
-  const meta = c.prepare("SELECT value FROM meta WHERE key = 'nextId'").get() as { value: string } | undefined;
-  if (!meta) {
-    // First run on this database: import the old JSON file if there is one
+// All callbacks run synchronously. Never hold a SQLite transaction across an await.
+function transaction<T>(c: DatabaseSync, begin: "BEGIN" | "BEGIN IMMEDIATE", run: () => T): T {
+  c.exec(begin);
+  try {
+    const result = run();
+    c.exec("COMMIT");
+    return result;
+  } catch (err) {
     try {
-      const legacy = JSON.parse(await readFile(LEGACY_JSON_PATH, "utf8")) as Partial<DB>;
-      const db: DB = { projects: legacy.projects ?? [], requirements: legacy.requirements ?? [], stories: legacy.stories ?? [], decisions: [], nextId: legacy.nextId ?? 1 };
-      await saveDb(db);
-      return db;
+      c.exec("ROLLBACK");
     } catch {
-      return { projects: [], requirements: [], stories: [], decisions: [], nextId: 1 };
+      // SQLite may already have rolled back. Keep the original error.
     }
+    throw err;
+  }
+}
+
+function readVersion(c: DatabaseSync): number {
+  const row = c.prepare("SELECT value FROM meta WHERE key = 'version'").get();
+  if (!row) return 0; // SQLite databases created before versioning
+  const version = Number(row.value);
+  if (!Number.isSafeInteger(version) || version < 0 || String(version) !== row.value) {
+    throw new Error("Invalid database version.");
+  }
+  return version;
+}
+
+// Read the token and all tables in the same transaction, even for read-only tools.
+function readSnapshot(c: DatabaseSync): DB | undefined {
+  const version = readVersion(c);
+  const meta = c.prepare("SELECT value FROM meta WHERE key = 'nextId'").get();
+  if (!meta) {
+    if (version !== 0) throw new Error("Missing nextId in a versioned database.");
+    return undefined;
   }
   const rows = <T>(table: string): T[] =>
     (c.prepare(`SELECT data FROM ${table} ORDER BY id`).all() as { data: string }[]).map((r) => JSON.parse(r.data) as T);
-  return { projects: rows<Project>("projects"), requirements: rows<Requirement>("requirements"), stories: rows<Story>("stories"), decisions: rows<Decision>("decisions"), nextId: Number(meta.value) };
+  return {
+    projects: rows<Project>("projects"), requirements: rows<Requirement>("requirements"),
+    stories: rows<Story>("stories"), decisions: rows<Decision>("decisions"),
+    nextId: Number(meta.value), version,
+  };
+}
+
+export async function loadDb(): Promise<DB> {
+  const c = openDb();
+  const snapshot = transaction(c, "BEGIN", () => readSnapshot(c));
+  if (snapshot) return snapshot;
+
+  let raw: string;
+  try {
+    raw = await readFile(LEGACY_JSON_PATH, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    return { projects: [], requirements: [], stories: [], decisions: [], nextId: 1, version: 0 };
+  }
+
+  return transaction(c, "BEGIN IMMEDIATE", () => {
+    // Another client may have initialized this file while we read db.json.
+    const winner = readSnapshot(c);
+    if (winner) return winner;
+    const legacy = JSON.parse(raw) as Partial<DB>;
+    if (!legacy || typeof legacy !== "object" || Array.isArray(legacy)) throw new Error("Invalid db.json.");
+    const db: DB = {
+      projects: legacy.projects ?? [], requirements: legacy.requirements ?? [],
+      stories: legacy.stories ?? [], decisions: legacy.decisions ?? [],
+      nextId: legacy.nextId ?? 1, version: 1,
+    };
+    writeSnapshot(c, db);
+    return db;
+  });
+}
+
+function writeSnapshot(c: DatabaseSync, db: DB): void {
+  c.exec("DELETE FROM projects; DELETE FROM requirements; DELETE FROM stories; DELETE FROM decisions;");
+  const put = (table: string, items: { id: number }[]) => {
+    const stmt = c.prepare(`INSERT INTO ${table} (id, data) VALUES (?, ?)`);
+    for (const item of items) stmt.run(item.id, JSON.stringify(item));
+  };
+  put("projects", db.projects);
+  put("requirements", db.requirements);
+  put("stories", db.stories);
+  put("decisions", db.decisions);
+  c.prepare(`
+    INSERT INTO meta (key, value) VALUES ('nextId', ?), ('version', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(String(db.nextId), String(db.version));
 }
 
 export async function saveDb(db: DB): Promise<void> {
   const c = openDb();
-  c.exec("BEGIN");
-  try {
-    c.exec("DELETE FROM projects; DELETE FROM requirements; DELETE FROM stories; DELETE FROM decisions; DELETE FROM meta;");
-    const put = (table: string, items: { id: number }[]) => {
-      const stmt = c.prepare(`INSERT INTO ${table} (id, data) VALUES (?, ?)`);
-      for (const item of items) stmt.run(item.id, JSON.stringify(item));
-    };
-    put("projects", db.projects);
-    put("requirements", db.requirements);
-    put("stories", db.stories);
-    put("decisions", db.decisions);
-    c.prepare("INSERT INTO meta (key, value) VALUES ('nextId', ?)").run(String(db.nextId));
-    c.exec("COMMIT");
-  } catch (err) {
-    c.exec("ROLLBACK");
-    throw err;
-  }
+  // Only advance the caller's token after COMMIT succeeds.
+  db.version = transaction(c, "BEGIN IMMEDIATE", () => {
+    if (readVersion(c) !== db.version) {
+      throw new Error("Write conflict: local changes were not saved. Reload the database and check any tracker changes before reapplying edits.");
+    }
+    const version = db.version + 1;
+    if (!Number.isSafeInteger(version)) throw new Error("Database version exhausted.");
+    writeSnapshot(c, { ...db, version });
+    return version;
+  });
 }
 
 // What is still missing to complete the project's current phase
